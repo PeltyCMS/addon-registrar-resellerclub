@@ -59,5 +59,6 @@
       "kind": "text",
       "required": false
     }
-  ]
+  ],
+  "maturity": "mock"
 }

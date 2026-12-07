@@ -3,7 +3,7 @@
 use md5::{Digest, Md5};
 use pelty_addon_registrar_common::*;
 use pelty_provisioning::registrar::{
-    Contact, RegistrarError, RegistrarModule, RegistrarResult, RemoteDomain,
+    Contact, DnsZoneRecord, RegistrarError, RegistrarModule, RegistrarResult, RemoteDomain,
 };
 use pelty_provisioning::registrars::{RegRequest, RegTransport};
 use pelty_provisioning::BoxFuture;
@@ -154,6 +154,130 @@ impl ResellerClub {
             ("billing-contact-id", c),
             ("invoice-option", "NoInvoice".into()),
         ]
+    }
+
+    /// LogicBoxes path segment for add/delete DNS endpoints (`ipv4`, `mx`, …).
+    fn rc_dns_kind(rtype: &str) -> Option<&'static str> {
+        match rtype.to_ascii_uppercase().as_str() {
+            "A" => Some("ipv4"),
+            "AAAA" => Some("ipv6"),
+            "CNAME" => Some("cname"),
+            "MX" => Some("mx"),
+            "TXT" => Some("txt"),
+            "NS" => Some("ns"),
+            "SRV" => Some("srv"),
+            _ => None,
+        }
+    }
+
+    fn rc_dns_host(host: &str) -> Option<String> {
+        let h = host.trim();
+        if h.is_empty() || h == "@" {
+            None
+        } else {
+            Some(h.to_string())
+        }
+    }
+
+    /// Flatten a search-records payload into zone rows (handles typed wrapper or flat map).
+    fn rc_parse_dns(v: &Value, fallback_type: &str) -> Vec<DnsZoneRecord> {
+        let mut out = vec![];
+        let push_obj = |out: &mut Vec<DnsZoneRecord>, o: &Value, rtype: &str| {
+            if !o.is_object() {
+                return;
+            }
+            if o.get("recsonpage").is_some() || o.get("recsindb").is_some() {
+                return;
+            }
+            let host = o["host"]
+                .as_str()
+                .or(o["hostname"].as_str())
+                .unwrap_or("@")
+                .trim_end_matches('.')
+                .to_string();
+            let host = if host.is_empty() { "@".into() } else { host };
+            let value = o["value"]
+                .as_str()
+                .or(o["rdata"].as_str())
+                .unwrap_or_default()
+                .into();
+            let ttl = o["timetolive"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .or(o["ttl"].as_u64().map(|n| n as u32))
+                .or(o["timetolive"].as_u64().map(|n| n as u32))
+                .unwrap_or(14400);
+            let priority = o["priority"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .or(o["priority"].as_u64().map(|n| n as u32));
+            let rtype = o["type"]
+                .as_str()
+                .or(o["recordType"].as_str())
+                .unwrap_or(rtype)
+                .to_string();
+            out.push(DnsZoneRecord {
+                rtype,
+                host,
+                value,
+                ttl,
+                priority,
+            });
+        };
+        match v {
+            Value::Object(map) => {
+                // Typed wrapper: { "A": { "1": {...}, "recsonpage": "1" }, ... }
+                let typed = ["A", "AAAA", "CNAME", "MX", "TXT", "NS", "SRV"]
+                    .iter()
+                    .any(|t| map.contains_key(*t));
+                if typed {
+                    for (k, child) in map {
+                        if let Value::Object(inner) = child {
+                            for (ik, rec) in inner {
+                                if ik == "recsonpage" || ik == "recsindb" {
+                                    continue;
+                                }
+                                push_obj(&mut out, rec, k);
+                            }
+                        }
+                    }
+                } else {
+                    for (k, child) in map {
+                        if k == "recsonpage" || k == "recsindb" || k == "status" || k == "message" {
+                            continue;
+                        }
+                        push_obj(&mut out, child, fallback_type);
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for rec in arr {
+                    push_obj(&mut out, rec, fallback_type);
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    async fn rc_dns_search(
+        &self,
+        domain: &str,
+        rtype: &str,
+    ) -> RegistrarResult<Vec<DnsZoneRecord>> {
+        let v = self
+            .rc(
+                "GET",
+                "/dns/manage/search-records.json",
+                &[
+                    ("domain-name", domain.into()),
+                    ("type", rtype.into()),
+                    ("no-of-records", "50".into()),
+                    ("page-no", "1".into()),
+                ],
+            )
+            .await?;
+        Ok(Self::rc_parse_dns(&v, rtype))
     }
 }
 
@@ -355,6 +479,84 @@ impl RegistrarModule for ResellerClub {
         })
     }
 
+    fn get_dns<'a>(
+        &'a self,
+        domain: &'a str,
+    ) -> BoxFuture<'a, RegistrarResult<Vec<DnsZoneRecord>>> {
+        Box::pin(async move {
+            let mut out = vec![];
+            for rtype in ["A", "AAAA", "CNAME", "MX", "TXT", "NS", "SRV"] {
+                match self.rc_dns_search(domain, rtype).await {
+                    Ok(mut rows) => out.append(&mut rows),
+                    // Zone not activated / empty type → treat as no rows.
+                    Err(RegistrarError::Remote(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn replace_dns<'a>(
+        &'a self,
+        domain: &'a str,
+        records: &'a [DnsZoneRecord],
+    ) -> BoxFuture<'a, RegistrarResult<()>> {
+        Box::pin(async move {
+            // Delete existing managed records, then add the replacement set.
+            for rtype in ["A", "AAAA", "CNAME", "MX", "TXT", "NS", "SRV"] {
+                let existing = match self.rc_dns_search(domain, rtype).await {
+                    Ok(rows) => rows,
+                    Err(RegistrarError::Remote(_)) => continue,
+                    Err(e) => return Err(e),
+                };
+                for old in existing {
+                    let Some(kind) = Self::rc_dns_kind(&old.rtype) else {
+                        continue;
+                    };
+                    let mut p: Vec<(&str, String)> =
+                        vec![("domain-name", domain.into()), ("value", old.value.clone())];
+                    let host;
+                    if let Some(h) = Self::rc_dns_host(&old.host) {
+                        host = h;
+                        p.push(("host", host));
+                    }
+                    let _ = self
+                        .rc(
+                            "POST",
+                            &format!("/dns/manage/delete-{kind}-record.json"),
+                            &p,
+                        )
+                        .await;
+                }
+            }
+            for r in records {
+                let Some(kind) = Self::rc_dns_kind(&r.rtype) else {
+                    return Err(RegistrarError::Remote(format!(
+                        "unsupported DNS record type {}",
+                        r.rtype
+                    )));
+                };
+                let mut p: Vec<(&str, String)> = vec![
+                    ("domain-name", domain.into()),
+                    ("value", r.value.clone()),
+                    ("ttl", r.ttl.max(60).to_string()),
+                ];
+                let host;
+                if let Some(h) = Self::rc_dns_host(&r.host) {
+                    host = h;
+                    p.push(("host", host));
+                }
+                if let Some(pr) = r.priority {
+                    p.push(("priority", pr.to_string()));
+                }
+                self.rc("POST", &format!("/dns/manage/add-{kind}-record.json"), &p)
+                    .await?;
+            }
+            Ok(())
+        })
+    }
+
     fn set_contact<'a>(
         &'a self,
         _domain: &'a str,
@@ -495,5 +697,51 @@ mod tests {
             r.transfer("x.ro", "bad", "").await,
             Err(RegistrarError::BadAuthCode)
         ));
+    }
+
+    #[tokio::test]
+    async fn resellerclub_dns() {
+        let (r, t) =
+            reg(json!({"reseller_id": "1", "api_key": "k", "customer_id": "7", "contact_id": "9"}));
+        // get_dns searches A,AAAA,CNAME,MX,TXT,NS,SRV
+        t.push(
+            200,
+            r#"{"1":{"host":"@","type":"A","value":"1.2.3.4","timetolive":"600"},"recsonpage":"1","recsindb":"1"}"#,
+        );
+        for _ in 0..6 {
+            t.push(200, r#"{"recsonpage":"0","recsindb":"0"}"#);
+        }
+        let rows = r.get_dns("pelty.ro").await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].value, "1.2.3.4");
+        assert!(t.requests()[0]
+            .url
+            .contains("/dns/manage/search-records.json"));
+        // replace_dns: search each type (A has one row), delete A, then add TXT
+        t.push(
+            200,
+            r#"{"1":{"host":"@","type":"A","value":"1.2.3.4","timetolive":"600"},"recsonpage":"1","recsindb":"1"}"#,
+        );
+        for _ in 0..6 {
+            t.push(200, r#"{"recsonpage":"0","recsindb":"0"}"#);
+        }
+        t.push(200, r#"{"status":"Success"}"#); // delete A
+        t.push(200, r#"{"status":"Success"}"#); // add TXT
+        r.replace_dns(
+            "pelty.ro",
+            &[DnsZoneRecord {
+                rtype: "TXT".into(),
+                host: "@".into(),
+                value: "v=spf1 -all".into(),
+                ttl: 600,
+                priority: None,
+            }],
+        )
+        .await
+        .unwrap();
+        let reqs = t.requests();
+        let last = reqs.last().unwrap();
+        assert!(last.url.contains("/dns/manage/add-txt-record.json"));
+        assert!(last.body.contains("value=v%3Dspf1+-all") || last.body.contains("value=v=spf1"));
     }
 }
